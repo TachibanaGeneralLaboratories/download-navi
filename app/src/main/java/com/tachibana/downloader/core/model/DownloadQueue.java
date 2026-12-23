@@ -1,6 +1,7 @@
 /*
  * Copyright (C) 2019 Tachibana General Laboratories, LLC
  * Copyright (C) 2019 Yaroslav Pronin <proninyaroslav@mail.ru>
+ * Copyright (C) 2026 Vaibhav Pandey <vaibhav.ppandey@proton.me>
  *
  * This file is part of Download Navi.
  *
@@ -43,6 +44,16 @@ class DownloadQueue
         if (queue.contains(downloadId))
             return;
         queue.push(downloadId);
+    }
+
+    public void remove(@NonNull UUID downloadId)
+    {
+        queue.remove(downloadId);
+    }
+
+    public void clear()
+    {
+        queue.clear();
     }
 
     public UUID pop()
