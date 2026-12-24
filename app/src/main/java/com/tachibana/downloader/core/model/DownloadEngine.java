@@ -1,6 +1,7 @@
 /*
  * Copyright (C) 2018-2022 Tachibana General Laboratories, LLC
  * Copyright (C) 2018-2022 Yaroslav Pronin <proninyaroslav@mail.ru>
+ * Copyright (C) 2026 Vaibhav Pandey <vaibhav.ppandey@proton.me>
  *
  * This file is part of Download Navi.
  *
@@ -59,8 +60,11 @@ import java.io.FileInputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.net.HttpURLConnection;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedQueue;
 
@@ -83,6 +87,12 @@ public class DownloadEngine {
     private final ConcurrentLinkedQueue<DownloadEngineListener> listeners = new ConcurrentLinkedQueue<>();
     private final HashMap<UUID, ChangeableParams> duringChange = new HashMap<>();
     private final DownloadQueue queue = new DownloadQueue();
+    /*
+     * Downloads that will be started again by DownloadScheduler. The service must
+     * stay alive for them, Android 12+ doesn't allow starting it from the background
+     * unless battery optimization is disabled
+     */
+    private final Set<UUID> scheduledDownloads = Collections.synchronizedSet(new HashSet<>());
     private DownloadNotifier notifier;
 
     private final PowerReceiver powerReceiver = new PowerReceiver();
@@ -237,7 +247,16 @@ public class DownloadEngine {
     }
 
     public boolean hasActiveDownloads() {
+        return !checkNoDownloads();
+    }
+
+    public boolean hasRunningDownloads() {
         return !activeDownloads.isEmpty();
+    }
+
+    public synchronized void forgetScheduledDownloads() {
+        queue.clear();
+        scheduledDownloads.clear();
     }
 
     public void changeParams(@NonNull UUID id,
@@ -300,6 +319,7 @@ public class DownloadEngine {
      */
 
     public synchronized void doRunDownload(@NonNull UUID id) {
+        scheduledDownloads.remove(id);
         if (duringChange.containsKey(id))
             return;
 
@@ -335,6 +355,8 @@ public class DownloadEngine {
             return;
 
         DownloadScheduler.undone(appContext, info);
+        scheduledDownloads.remove(info.id);
+        queue.remove(info.id);
         repo.deleteInfo(info, withFile);
 
         DownloadThread task = activeDownloads.get(info.id);
@@ -390,6 +412,8 @@ public class DownloadEngine {
                             } finally {
                                 duringChange.remove(id);
                                 String name = (info == null ? null : info.fileName);
+                                if (runAfter || urlChanged)
+                                    scheduledDownloads.add(id);
                                 notifyListeners((listener) -> listener.onParamsApplied(id, name, err[0]));
                                 if (runAfter || urlChanged)
                                     runDownload(id);
@@ -474,17 +498,31 @@ public class DownloadEngine {
     }
 
     private boolean checkNoDownloads() {
-        return activeDownloads.isEmpty();
+        return activeDownloads.isEmpty() && scheduledDownloads.isEmpty();
     }
 
     private void onDownloadCompleted(UUID infoId) {
-        handleStatusCode(infoId);
+        disposables.add(repo.getInfoByIdSingle(infoId)
+                .subscribeOn(Schedulers.io())
+                .observeOn(AndroidSchedulers.mainThread())
+                .subscribe((info) -> {
+                            handleStatusCode(info);
+                            finishDownload(infoId);
+                        },
+                        (Throwable t) -> {
+                            Log.e(TAG, "Getting info " + infoId + " error", t);
+                            finishDownload(infoId);
+                        })
+        );
+    }
+
+    private void finishDownload(UUID infoId) {
         activeDownloads.remove(infoId);
         scheduleWaitingDownload();
 
         var params = duringChange.get(infoId);
         if (params == null) {
-            if (checkNoDownloads()) {
+            if (!hasRunningDownloads()) {
                 notifyListeners(DownloadEngineListener::onDownloadsCompleted);
             }
         } else {
@@ -492,21 +530,20 @@ public class DownloadEngine {
         }
     }
 
-    private void handleStatusCode(UUID infoId) {
-        getInfoByIdSingle(infoId, (info) -> {
-            switch (info.statusCode) {
-                case StatusCode.STATUS_WAITING_TO_RETRY:
-                case StatusCode.STATUS_WAITING_FOR_NETWORK:
-                    runDownload(info);
-                    break;
-                case HttpURLConnection.HTTP_UNAUTHORIZED:
-                    /* TODO: request authorization from user */
-                    break;
-                case HttpURLConnection.HTTP_PROXY_AUTH:
-                    /* TODO: proxy support */
-                    break;
-            }
-        });
+    private void handleStatusCode(DownloadInfo info) {
+        switch (info.statusCode) {
+            case StatusCode.STATUS_WAITING_TO_RETRY:
+            case StatusCode.STATUS_WAITING_FOR_NETWORK:
+                scheduledDownloads.add(info.id);
+                runDownload(info);
+                break;
+            case HttpURLConnection.HTTP_UNAUTHORIZED:
+                /* TODO: request authorization from user */
+                break;
+            case HttpURLConnection.HTTP_PROXY_AUTH:
+                /* TODO: proxy support */
+                break;
+        }
     }
 
     private void handleDownloadError(UUID id, Throwable t) {
@@ -606,7 +643,7 @@ public class DownloadEngine {
         return activeDownloads.size() == pref.maxActiveDownloads();
     }
 
-    private void scheduleWaitingDownload() {
+    private synchronized void scheduleWaitingDownload() {
         if (isMaxActiveDownloads())
             return;
 
@@ -614,6 +651,7 @@ public class DownloadEngine {
         if (id == null)
             return;
 
+        scheduledDownloads.add(id);
         runDownload(id);
     }
 

@@ -1,6 +1,7 @@
 /*
  * Copyright (C) 2018, 2019 Tachibana General Laboratories, LLC
  * Copyright (C) 2018, 2019 Yaroslav Pronin <proninyaroslav@mail.ru>
+ * Copyright (C) 2026 Vaibhav Pandey <vaibhav.ppandey@proton.me>
  *
  * This file is part of Download Navi.
  *
@@ -104,8 +105,7 @@ public class DownloadService extends Service
         @Override
         public void onDownloadsCompleted()
         {
-            if (checkStopService())
-                stopService();
+            stopServiceIfNeeded();
         }
 
         @Override
@@ -122,10 +122,17 @@ public class DownloadService extends Service
             makeApplyingParamsNotify();
             if (e != null && name != null)
                 makeApplyingParamsErrorNotify(id, name, e);
-            if (checkStopService())
-                stopService();
+            stopServiceIfNeeded();
         }
     };
+
+    private void stopServiceIfNeeded()
+    {
+        if (checkStopService())
+            stopService();
+        else if (!downloadsApplyingParams && !engine.hasRunningDownloads())
+            setKeepCpuAwake(false);
+    }
 
     private boolean checkStopService()
     {
@@ -189,15 +196,19 @@ public class DownloadService extends Service
             switch (intent.getAction()) {
                 case NotificationReceiver.NOTIFY_ACTION_SHUTDOWN_APP:
                 case ACTION_SHUTDOWN:
-                    if (engine != null)
+                    if (engine != null) {
+                        engine.forgetScheduledDownloads();
                         engine.stopDownloads();
+                    }
                     if (!downloadsApplyingParams && (engine == null || !engine.hasActiveDownloads()))
                         stopService();
                     return START_NOT_STICKY;
                 case ACTION_RUN_DOWNLOAD:
                     id = (UUID)intent.getSerializableExtra(TAG_DOWNLOAD_ID);
-                    if (id != null && engine != null)
+                    if (id != null && engine != null) {
+                        setKeepCpuAwake(pref.cpuDoNotSleep());
                         engine.doRunDownload(id);
+                    }
                     break;
                 case ACTION_CHANGE_PARAMS:
                     id = (UUID)intent.getSerializableExtra(TAG_DOWNLOAD_ID);
@@ -423,6 +434,6 @@ public class DownloadService extends Service
     private void handleSettingsChanged(String key)
     {
         if (key.equals(getString(R.string.pref_key_cpu_do_not_sleep)))
-            setKeepCpuAwake(pref.cpuDoNotSleep());
+            setKeepCpuAwake(pref.cpuDoNotSleep() && engine.hasRunningDownloads());
     }
 }
